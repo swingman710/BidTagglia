@@ -766,11 +766,18 @@ const searchCache = new Map(); // opportunity id -> lower-cased text of every fi
 // so they're folded into the same blob.
 let quoteCompanyText = new Map(); // opportunity id -> company names on its quotes
 
+let bidToCompanies = new Map(); // opportunity id -> companies on its proposals
+
 function rebuildQuoteCompanyText() {
   quoteCompanyText = new Map();
+  bidToCompanies = new Map();
   for (const q of quotesCache) {
     if (!q.company) continue;
     const key = String(q.opportunity_id);
+    if (q.type === "proposal") {
+      if (!bidToCompanies.has(key)) bidToCompanies.set(key, []);
+      bidToCompanies.get(key).push(q.company);
+    }
     const seen = quoteCompanyText.get(key);
     quoteCompanyText.set(key, seen ? seen + " " + q.company : String(q.company));
   }
@@ -1874,7 +1881,34 @@ function render() {
 // ROW_LIMIT the table draws — the row cap is there to keep the page quick to
 // paint, and has nothing to do with what you asked for.
 
-// [header, how to read it off a bid] — the on-screen columns, in table order.
+// Every company on the bid's proposal quotes — the same rule as bidToIds() —
+// each named once.
+function bidToNames(o) {
+  const names = new Map(); // company key -> name as shown
+  for (const company of bidToCompanies.get(String(o.id)) || []) {
+    const name = canonicalCompany(company);
+    if (name) names.set(companyKey(name), name);
+  }
+  return [...names.values()];
+}
+
+// [header, how to read it off a bid] — the default export.
+// "Current value" is the form field of that name, not oppValue(), which
+// prefers the latest proposal price.
+const EXPORT_KEY_COLUMNS = [
+  ["Bid number", (o) => o.internalBidNumber],
+  ["Status", (o) => o.status],
+  ["Division", (o) => o.division],
+  ["Project name", (o) => o.name],
+  ["Current value", (o) => o.budgetedProjectValue],
+  ["Bid to", bidToNames],
+  ["Due date", (o) => o.bidDueDate],
+  ["Days until due", (o) => (hasCountdown(o) ? daysUntil(o.bidDueDate) : "")],
+  ["Lead estimator", (o) => o.leadEstimator],
+  ["State", (o) => o.state],
+];
+
+// The on-screen columns, in table order. These open the "every field" export.
 const EXPORT_TABLE_COLUMNS = [
   ["Opportunity", (o) => o.name],
   ["Project #", (o) => o.internalBidNumber],
@@ -1924,7 +1958,7 @@ const EXPORT_EXTRA_COLUMNS = [
 function exportColumns(which) {
   return which === "all"
     ? EXPORT_TABLE_COLUMNS.concat(EXPORT_EXTRA_COLUMNS)
-    : EXPORT_TABLE_COLUMNS;
+    : EXPORT_KEY_COLUMNS;
 }
 
 // One CSV cell. A value containing a comma, a quote or a newline has to be
@@ -2024,7 +2058,7 @@ function runExport() {
   const rows = lastVisible;
   if (!rows.length) return;
   downloadCsv(
-    buildCsv(rows, exportColumns(picked ? picked.value : "table")),
+    buildCsv(rows, exportColumns(picked ? picked.value : "key")),
     exportFilename()
   );
   closeExport();
