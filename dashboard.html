@@ -937,11 +937,31 @@
           </label>
         </div>
 
+        <div class="field">
+          <label>Format</label>
+          <div class="export-formats">
+            <label class="export-opt">
+              <input type="radio" name="export-format" value="xlsx" checked />
+              <span>
+                Excel (.xlsx)
+                <small>Formatted table with filters</small>
+              </span>
+            </label>
+            <label class="export-opt">
+              <input type="radio" name="export-format" value="csv" />
+              <span>
+                CSV (.csv)
+                <small>Plain data for other programs</small>
+              </span>
+            </label>
+          </div>
+        </div>
+
         <p class="export-note" id="export-note"></p>
 
         <div class="modal-actions">
           <button type="button" class="btn-ghost" id="export-cancel">Cancel</button>
-          <button type="button" class="btn-primary" id="export-go">Download CSV</button>
+          <button type="button" class="btn-primary" id="export-go">Download</button>
         </div>
       </div>
     </div>

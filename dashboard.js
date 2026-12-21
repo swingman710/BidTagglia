@@ -1876,8 +1876,8 @@ function render() {
 }
 
 // ---------- Export ----------
-// Whatever the filters, the search box and the sort currently add up to, as a
-// CSV. Deliberately exports every matching bid rather than the first
+// Whatever the filters, the search box and the sort currently add up to, as an
+// Excel workbook or a CSV. Deliberately exports every matching bid rather than the first
 // ROW_LIMIT the table draws — the row cap is there to keep the page quick to
 // paint, and has nothing to do with what you asked for.
 
@@ -1979,8 +1979,169 @@ function buildCsv(rows, columns) {
   return "\ufeff" + lines.join("\r\n") + "\r\n";
 }
 
-function downloadCsv(text, filename) {
-  const blob = new Blob([text], { type: "text/csv;charset=utf-8" });
+// ExcelJS is close to a megabyte, so it is only fetched the first time
+// somebody asks for a workbook. Pinned, with a hash, because it handles every
+// bid in the file.
+const EXCELJS_URL =
+  "https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js";
+const EXCELJS_HASH =
+  "sha384-Pqp51FUN2/qzfxZxBCtF0stpc9ONI6MYZpVqmo8m20SoaQCzf+arZvACkLkirlPz";
+let excelJsLoading = null;
+
+function loadExcelJs() {
+  if (window.ExcelJS) return Promise.resolve(window.ExcelJS);
+  if (!excelJsLoading) {
+    excelJsLoading = new Promise((resolve, reject) => {
+      const script = document.createElement("script");
+      script.src = EXCELJS_URL;
+      script.integrity = EXCELJS_HASH;
+      script.crossOrigin = "anonymous";
+      script.onload = () => resolve(window.ExcelJS);
+      script.onerror = () => {
+        excelJsLoading = null; // so the next click tries again
+        script.remove();
+        reject(new Error("the Excel library could not be loaded"));
+      };
+      document.head.appendChild(script);
+    });
+  }
+  return excelJsLoading;
+}
+
+// How a column behaves in the workbook, by header. Anything not listed is
+// plain text, sized to fit what is in it.
+const XLSX_COLUMN_KINDS = {
+  "Current value": "money",
+  "Project value": "money",
+  "Budgeted project value": "money",
+  "Budgeted cost": "money",
+  "Final price": "money",
+  "Due date": "date",
+  "Bid due date": "date",
+  "Estimated project start": "date",
+  "Estimated project end": "date",
+  "Documents received": "date",
+  "Days until due": "days",
+  "Estimated labor hours": "number",
+  "Estimated square footage": "number",
+  "Ranking": "rank",
+};
+const XLSX_FORMATS = {
+  money: '"$"#,##0',
+  date: "mm/dd/yyyy",
+  days: "0",
+  number: "#,##0.##",
+  rank: "0.0",
+};
+
+// The status pill and countdown colours from the light theme, [text, fill].
+const XLSX_STATUS_COLORS = {
+  open: ["FF2F6AD6", "FFE9F0FE"],
+  won: ["FF16A34A", "FFE7F5EC"],
+  lost: ["FFDC2626", "FFFDECEC"],
+  hold: ["FFB45309", "FFFDF0DB"],
+};
+
+// A real number or date where the column calls for one, so Excel can sort and
+// total it; otherwise the text as it stands.
+function xlsxValue(value, kind) {
+  if (value == null || value === "") return null;
+  if (kind === "date") {
+    const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value));
+    // ExcelJS writes dates in UTC; local midnight would land on the wrong day.
+    return m ? new Date(Date.UTC(+m[1], m[2] - 1, +m[3])) : String(value);
+  }
+  if (kind) {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : String(value);
+  }
+  const text = Array.isArray(value) ? value.join("; ") : String(value);
+  return text.slice(0, 32767); // the most one Excel cell can hold
+}
+
+async function buildXlsx(rows, columns) {
+  const ExcelJS = await loadExcelJs();
+  const book = new ExcelJS.Workbook();
+  book.creator = "BidTagglia";
+  const sheet = book.addWorksheet("Bids", {
+    views: [{ state: "frozen", ySplit: 1, showGridLines: false }],
+    pageSetup: {
+      orientation: "landscape", fitToPage: true, fitToWidth: 1, fitToHeight: 0,
+      printTitlesRow: "1:1",
+    },
+  });
+
+  const kinds = columns.map(([header]) => XLSX_COLUMN_KINDS[header]);
+  const data = rows.map((o) =>
+    columns.map(([, read], i) => xlsxValue(read(o), kinds[i]))
+  );
+  sheet.addTable({
+    name: "Bids",
+    ref: "A1",
+    headerRow: true,
+    style: { theme: "TableStyleLight1", showRowStripes: true },
+    columns: columns.map(([header]) => ({ name: header, filterButton: true })),
+    rows: data,
+  });
+
+  const rule = { style: "thin", color: { argb: "FFE2E6EE" } };
+  const fill = (argb) => ({
+    type: "pattern", pattern: "solid", fgColor: { argb },
+  });
+
+  columns.forEach(([header], i) => {
+    const kind = kinds[i];
+    // Wide enough for the header and its filter button, then for the longest
+    // value, up to a limit past which the text wraps instead.
+    let width = header.length + 7;
+    for (const row of data) {
+      const v = row[i];
+      if (v == null) continue;
+      const length =
+        kind === "money" ? currency.format(v).length
+        : kind === "date" ? 10
+        : String(v).length;
+      if (length + 4 > width) width = length + 4;
+    }
+    sheet.getColumn(i + 1).width = Math.min(width, 46);
+
+    const head = sheet.getCell(1, i + 1);
+    head.font = { name: "Calibri", size: 11, bold: true, color: { argb: "FFFFFFFF" } };
+    head.fill = fill("FF4D525F");
+    head.alignment = {
+      vertical: "middle", horizontal: kind ? "right" : "left", indent: 1,
+    };
+
+    data.forEach((row, r) => {
+      const cell = sheet.getCell(r + 2, i + 1);
+      cell.font = { name: "Calibri", size: 11, color: { argb: "FF2A3040" } };
+      cell.border = { bottom: rule };
+      cell.alignment = {
+        vertical: "middle", horizontal: kind ? "right" : "left",
+        indent: 1, wrapText: !kind,
+      };
+      if (kind) cell.numFmt = XLSX_FORMATS[kind];
+
+      let colors = null;
+      if (header === "Status" && row[i]) {
+        colors = XLSX_STATUS_COLORS[statusClass(row[i])];
+      } else if (kind === "days" && row[i] != null) {
+        const days = row[i];
+        colors = XLSX_STATUS_COLORS[days >= 10 ? "won" : days >= 1 ? "hold" : "lost"];
+      }
+      if (colors) {
+        cell.font = { ...cell.font, bold: true, color: { argb: colors[0] } };
+        cell.fill = fill(colors[1]);
+      }
+    });
+  });
+  sheet.getRow(1).height = 24;
+
+  return book.xlsx.writeBuffer();
+}
+
+function downloadFile(content, type, filename) {
+  const blob = new Blob([content], { type });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
@@ -1992,12 +2153,12 @@ function downloadCsv(text, filename) {
   setTimeout(() => URL.revokeObjectURL(url), 10000);
 }
 
-function exportFilename() {
+function exportFilename(extension) {
   const now = new Date();
   const stamp =
     `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-` +
     String(now.getDate()).padStart(2, "0");
-  return `battag-bids-${stamp}.csv`;
+  return `battag-bids-${stamp}.${extension}`;
 }
 
 // A plain-English recap of what is about to be exported, so nobody has to
@@ -2053,14 +2214,37 @@ function closeExport() {
   if (modal) modal.hidden = true;
 }
 
-function runExport() {
+async function runExport() {
   const picked = document.querySelector('input[name="export-cols"]:checked');
   const rows = lastVisible;
   if (!rows.length) return;
-  downloadCsv(
-    buildCsv(rows, exportColumns(picked ? picked.value : "key")),
-    exportFilename()
-  );
+  const columns = exportColumns(picked ? picked.value : "key");
+  const format = document.querySelector('input[name="export-format"]:checked');
+
+  if (format && format.value === "csv") {
+    downloadFile(
+      buildCsv(rows, columns), "text/csv;charset=utf-8", exportFilename("csv")
+    );
+  } else {
+    const button = document.getElementById("export-go");
+    button.disabled = true;
+    button.textContent = "Preparing…";
+    try {
+      downloadFile(
+        await buildXlsx(rows, columns),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        exportFilename("xlsx")
+      );
+    } catch (error) {
+      toastError(
+        `Could not make the Excel file: ${error.message}. Try again, or choose CSV.`
+      );
+      return;
+    } finally {
+      button.disabled = false;
+      button.textContent = "Download";
+    }
+  }
   closeExport();
   toastOk(`Exported ${rows.length.toLocaleString()} bids`);
 }
